@@ -186,21 +186,44 @@ def get_ticker(symbol: str = KRAKEN_SYMBOL) -> dict | None:
 
 
 def get_derivatives_data(symbol: str = "BTCUSDT") -> dict:
-    data = {"funding_rate": 0.0, "funding_rate_pct": 0.0, "open_interest": 0.0, "status": "ok"}
+    """
+    Получение ставки финансирования (Funding Rate) и Открытого Интереса (Open Interest)
+    через публичный REST API OKX (BTC-USDT-SWAP).
+    """
+    data = {
+        "funding_rate": 0.0,
+        "funding_rate_pct": 0.0,
+        "open_interest": 0.0,
+        "status": "error",
+        "source": "okx",
+    }
     try:
-        f_res = requests.get(f"https://fapi.binance.com/fapi/v1/fundingRate?symbol={symbol}&limit=1", timeout=5)
-        if f_res.status_code == 200:
-            f_json = f_res.json()
-            if f_json and isinstance(f_json, list):
-                rate = float(f_json[0].get("fundingRate", 0.0))
-                data["funding_rate"] = rate
-                data["funding_rate_pct"] = rate * 100.0
-        oi_res = requests.get(f"https://fapi.binance.com/fapi/v1/openInterest?symbol={symbol}", timeout=5)
+        f_res = requests.get(
+            "https://www.okx.com/api/v5/public/funding-rate?instId=BTC-USDT-SWAP",
+            timeout=6,
+        )
+        f_res.raise_for_status()
+        f_json = f_res.json()
+        rows = f_json.get("data", []) if isinstance(f_json, dict) else []
+        if rows and rows[0].get("fundingRate") not in (None, ""):
+            rate = float(rows[0]["fundingRate"])
+            data["funding_rate"] = rate
+            data["funding_rate_pct"] = rate * 100.0
+            data["status"] = "ok"
+
+        oi_res = requests.get(
+            "https://www.okx.com/api/v5/public/open-interest?instId=BTC-USDT-SWAP",
+            timeout=6,
+        )
         if oi_res.status_code == 200:
-            data["open_interest"] = float(oi_res.json().get("openInterest", 0.0))
+            oi_json = oi_res.json()
+            oi_rows = oi_json.get("data", []) if isinstance(oi_json, dict) else []
+            if oi_rows and oi_rows[0].get("oiCcy") not in (None, ""):
+                data["open_interest"] = float(oi_rows[0]["oiCcy"])
+
         return data
     except Exception as e:
-        logging.warning(f"Derivatives API warning: {e}")
+        logging.warning(f"OKX derivatives warning: {e}")
         data["status"] = "error"
         return data
 
@@ -331,7 +354,7 @@ async def stats_command(update: Update, context):
             f"💰 *Balance:* `${stats['paper_balance']:.2f}`\n"
             f"📈 *Total Trades:* `{stats['total_trades']}` | *WR:* `{wr:.1f}%`\n"
             f"💵 *Total PnL:* `${stats['total_pnl']:.2f}` (`{roi:+.2f}%`)\n"
-            f"📅 *Today PnL:* `${stats.get('daily_pnl', 0.0):+.2f}` | *Trades:* `{stats.get('daily_trades', 0)}/{MAX_TRADES_PER_DAY}`\n"
+            f"📅 *Today PnL:* `${stats.get('daily_pnl', 0.0):+.2f}` | *Trades:* `{stats.get('daily_trades', 0)}` (unlim)\n"
             f"🛡️ *Stops (Day / Streak):* `{stats.get('daily_stop_streak', 0)}/{MAX_CONSECUTIVE_STOPS}` | "
             f"`{stats.get('consecutive_stops', 0)}/{MAX_CROSS_DAY_STOPS}`\n"
             f"⚙️ *ATR Mult:* `{ATR_MULTIPLIER}x` | *BB Std:* `{BB_STD}` | *TP:* `{TAKE_PROFIT_PCT*100:.1f}%`\n"
@@ -420,6 +443,31 @@ async def close_command(update: Update, context):
         logging.error(f"[ERROR] /close: {e}", exc_info=True)
 
 
+async def reset_cb_command(update: Update, context):
+    try:
+        stats = load_state()
+        if stats.get("open_position"):
+            await update.message.reply_text(
+                "⚠️ *Нельзя сбросить стоп-кран при открытой позиции* (`open_position` активна). Сначала закройте позицию через `/close`.",
+                parse_mode="Markdown",
+            )
+            return
+
+        stats["daily_stop_streak"] = 0
+        stats["consecutive_stops"] = 0
+        stats["last_stop_time"] = 0
+        save_state(stats)
+
+        logging.info("[RESET_CB] Stop counters reset via Telegram command")
+        await update.message.reply_text(
+            "✅ *Стоп-кран (Circuit Breaker) сброшен*\n"
+            "`daily_stop_streak = 0` | `consecutive_stops = 0` | `last_stop_time = 0`",
+            parse_mode="Markdown",
+        )
+    except Exception as e:
+        logging.error(f"[ERROR] /reset_cb: {e}", exc_info=True)
+
+
 async def shutdown_command(update: Update, context):
     try:
         await update.message.reply_text("🛑 *Bot Shutdown Initiated*", parse_mode="Markdown")
@@ -439,6 +487,7 @@ def run_bot():
     app.add_handler(CommandHandler("stats", stats_command))
     app.add_handler(CommandHandler("pos", pos_command))
     app.add_handler(CommandHandler("close", close_command))
+    app.add_handler(CommandHandler("reset_cb", reset_cb_command))
     app.add_handler(CommandHandler("shutd", shutdown_command))
 
     async def trading_loop():
@@ -581,10 +630,6 @@ def run_bot():
 
                         if stats.get("daily_pnl", 0.0) <= -(stats["paper_balance"] * MAX_DAILY_LOSS_PCT):
                             logging.info("CIRCUIT BREAKER: max daily loss reached today")
-                            await asyncio.sleep(60)
-                            continue
-
-                        if stats.get("daily_trades", 0) >= MAX_TRADES_PER_DAY:
                             await asyncio.sleep(60)
                             continue
 

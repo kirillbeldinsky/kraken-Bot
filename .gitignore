@@ -5,3 +5,17 @@ bot_state.json
 .env
 config.py
 venv/
+
+# Secrets, state, backups & test artifacts
+*.env
+Api_kraken.env
+bot_state.json
+bot_state.json.*
+bot.log
+*.bak
+*.bak_*
+*.backup
+*.csv
+__pycache__/
+venv/
+.venv/
