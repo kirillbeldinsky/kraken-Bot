@@ -4,7 +4,7 @@ import logging
 import os
 import time
 import uuid
-from datetime import date
+from datetime import date, datetime, timezone
 import requests
 from dotenv import load_dotenv
 from telegram import Bot, Update
@@ -44,7 +44,20 @@ LIMIT_PRICE_OFFSET = 0.0
 # --- ФИЛЬТРЫ И ЗАЩИТА (DAILY + CROSS-DAY CIRCUIT BREAKER) ---
 MIN_ATR_PCT = 0.00045
 TREND_FILTER = True
+HTF_TREND_FILTER = True
+HTF_TIMEFRAME = 60
+HTF_CACHE_TTL_SEC = 300
+_htf_cache = {"ts": 0.0, "trend": "range"}
 COOLDOWN_HOURS = 4
+TP_COOLDOWN_HOURS = 2.0            # пауза 2 часа после удачного тейк-профита
+RANGE_24H_EDGE_PCT = 0.18         # запрет входов в крайних 18% диапазона 24h Low/High
+EOD_NO_NEW_START_MIN = 22 * 60 + 30  # 22:30 UTC — запрет новых входов перед сменой суток
+EOD_NO_NEW_END_MIN = 15              # 00:15 UTC — возобновление после пересчёта суток
+
+# --- AUTOMATIC TRAILING STOP ---
+AUTO_TRAILING_ENABLED = True
+TRAILING_TRIGGER_RATIO = 0.65     # активация после прохождения >= 65% пути до TP
+TRAILING_ATR_MULT = 1.4           # дистанция подтягивания от экстремума = 1.4 * ATR
 MAX_TRADES_PER_DAY = 3
 MAX_CONSECUTIVE_STOPS = 2       # дневной лимит стопов подряд
 MAX_CROSS_DAY_STOPS = 3         # сквозной лимит стопов подряд через границу дней
@@ -62,9 +75,11 @@ MIN_FUNDING_SHORT = -0.0003
 bot = Bot(token=TELEGRAM_TOKEN) if TELEGRAM_TOKEN else None
 shutdown_event = None
 
+logging.root.handlers.clear()
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
+    format="%(asctime)
+logging.getLogger("httpx").setLevel(logging.WARNING)s | %(levelname)s | %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
     handlers=[
         logging.StreamHandler(),
@@ -83,6 +98,7 @@ def default_state() -> dict:
         "open_position": None,
         "pending_order": None,
         "last_stop_time": 0,
+        "last_tp_time": 0,
         "last_exit_price": None,
         "last_exit_time": 0,
         "daily_trades": 0,
@@ -91,6 +107,18 @@ def default_state() -> dict:
         "consecutive_stops": 0,
         "missed_limit_orders": 0,
         "blocked_impulse_signals": 0,
+        "last_loop_ts": 0.0,
+        "last_skip_reason": None,
+        "skip_counts": {
+            "low_vol_or_atr": 0,
+            "no_signal": 0,
+            "funding_filter": 0,
+            "trend_filter": 0,
+            "impulse_or_vol_exp": 0,
+            "tp_cooldown": 0,
+            "eod_no_new_entry_utc": 0,
+            "near_24h_edge": 0,
+        },
         "last_day": str(date.today()),
     }
 
@@ -196,6 +224,8 @@ def finalize_trade_close(
     stats["daily_pnl"] = float(stats.get("daily_pnl", 0.0)) + net_pnl
     stats["last_exit_price"] = float(exit_price)
     stats["last_exit_time"] = now_ts
+    if net_pnl > 0:
+        stats["last_tp_time"] = now_ts
     stats["open_position"] = None
 
     if is_stop:
@@ -315,6 +345,49 @@ async def close_command(update: Update, context) -> None:
             pass
 
 
+def record_skip(stats: dict, reason: str, log_msg: str | None = None) -> None:
+    stats["last_skip_reason"] = reason
+    sc = stats.setdefault("skip_counts", {})
+    sc[reason] = int(sc.get(reason, 0)) + 1
+    save_state(stats)
+    if log_msg:
+        logging.info(log_msg)
+
+
+async def diag_command(update: Update, context) -> None:
+    stats = load_state()
+    last_ts = float(stats.get("last_loop_ts", 0.0) or 0.0)
+    age_sec = int(time.time() - last_ts) if last_ts > 0 else -1
+    sc = stats.get("skip_counts", {})
+    msg = (
+        f"🩺 *{VERSION} Diag*\n"
+        f"Loop age: `{age_sec}s` | Last skip: `{stats.get('last_skip_reason')}`\n"
+        f"Impulse blocked: `{stats.get('blocked_impulse_signals', 0)}` | Missed limits: `{stats.get('missed_limit_orders', 0)}`\n"
+        f"Skips: low_va=`{sc.get('low_vol_or_atr', 0)}`, no_sig=`{sc.get('no_signal', 0)}`, "
+        f"fund=`{sc.get('funding_filter', 0)}`, trend=`{sc.get('trend_filter', 0)}`, imp=`{sc.get('impulse_or_vol_exp', 0)}`"
+    )
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+
+async def reset_cb_command(update: Update, context) -> None:
+    stats = load_state()
+    if stats.get("open_position"):
+        await update.message.reply_text(
+            "⚠️ Нельзя сбросить стоп-кран при открытой позиции (`open_position` активна).",
+            parse_mode="Markdown",
+        )
+        return
+    stats["daily_stop_streak"] = 0
+    stats["consecutive_stops"] = 0
+    stats["last_stop_time"] = 0
+    save_state(stats)
+    logging.info("[RESET_CB] Stop counters reset via /reset_cb")
+    await update.message.reply_text(
+        "✅ *Circuit Breaker сброшен*\n`daily_stop_streak=0` | `consecutive_stops=0` | `last_stop_time=0`",
+        parse_mode="Markdown",
+    )
+
+
 async def shutdown_command(update: Update, context) -> None:
     try:
         logging.info("[CMD] /shutd received - initiating shutdown")
@@ -331,6 +404,28 @@ async def shutdown_command(update: Update, context) -> None:
 
 # --- KRAKEN & BINANCE PUBLIC API ---
 def get_ohlc(symbol: str = KRAKEN_SYMBOL, interval: int = TIMEFRAME, limit: int = LIMIT) -> dict | None:
+    """Получение свечей BTC-USDT-SWAP через публичный REST API OKX (с резервом на Kraken)."""
+    bar_map = {15: "15m", 60: "1H", 240: "4H"}
+    bar_str = bar_map.get(interval, "15m")
+    try:
+        url = f"https://www.okx.com/api/v5/market/candles?instId=BTC-USDT-SWAP&bar={bar_str}&limit={limit}"
+        r = requests.get(url, timeout=10)
+        r.raise_for_status()
+        payload = r.json()
+        rows = payload.get("data", []) if isinstance(payload, dict) else []
+        if rows:
+            rows = list(reversed(rows))
+            return {
+                "times": [int(c[0]) // 1000 for c in rows],
+                "opens": [float(c[1]) for c in rows],
+                "highs": [float(c[2]) for c in rows],
+                "lows": [float(c[3]) for c in rows],
+                "closes": [float(c[4]) for c in rows],
+                "volumes": [float(c[5]) for c in rows],
+            }
+    except Exception as e:
+        logging.warning(f"OKX OHLC fallback to Kraken: {e}")
+
     try:
         url = f"https://api.kraken.com/0/public/OHLC?pair={symbol}&interval={interval}"
         r = requests.get(url, timeout=10)
@@ -358,6 +453,21 @@ def get_ohlc(symbol: str = KRAKEN_SYMBOL, interval: int = TIMEFRAME, limit: int 
 
 
 def get_ticker(symbol: str = KRAKEN_SYMBOL) -> dict | None:
+    """Получение лучшего bid/ask/last для BTC-USDT-SWAP с OKX (с резервом на Kraken)."""
+    try:
+        resp = requests.get("https://www.okx.com/api/v5/market/ticker?instId=BTC-USDT-SWAP", timeout=8)
+        resp.raise_for_status()
+        rows = resp.json().get("data", []) if isinstance(resp.json(), dict) else []
+        if rows:
+            t = rows[0]
+            return {
+                "bid": float(t["bidPx"]),
+                "ask": float(t["askPx"]),
+                "last": float(t["last"]),
+            }
+    except Exception as e:
+        logging.warning(f"OKX ticker fallback to Kraken: {e}")
+
     try:
         resp = requests.get(f"https://api.kraken.com/0/public/Ticker?pair={symbol}", timeout=10)
         resp.raise_for_status()
@@ -377,21 +487,96 @@ def get_ticker(symbol: str = KRAKEN_SYMBOL) -> dict | None:
 
 
 def get_derivatives_data(symbol: str = "BTCUSDT") -> dict:
-    data = {"funding_rate": 0.0, "funding_rate_pct": 0.0, "open_interest": 0.0, "status": "ok"}
+    """
+    Получение Funding Rate и Open Interest с резервированием источников:
+    OKX (BTC-USDT-SWAP) -> Bybit -> Binance Futures.
+    """
+    data = {
+        "funding_rate": 0.0,
+        "funding_rate_pct": 0.0,
+        "open_interest": 0.0,
+        "status": "error",
+        "source": "none",
+    }
+
+    # 1. OKX SWAP
     try:
-        f_res = requests.get(f"https://fapi.binance.com/fapi/v1/fundingRate?symbol={symbol}&limit=1", timeout=5)
+        f_res = requests.get(
+            "https://www.okx.com/api/v5/public/funding-rate?instId=BTC-USDT-SWAP",
+            timeout=5,
+        )
+        if f_res.status_code == 200:
+            rows = f_res.json().get("data", []) if isinstance(f_res.json(), dict) else []
+            if rows and rows[0].get("fundingRate") not in (None, ""):
+                rate = float(rows[0]["fundingRate"])
+                data["funding_rate"] = rate
+                data["funding_rate_pct"] = rate * 100.0
+                data["status"] = "ok"
+                data["source"] = "okx"
+
+        oi_res = requests.get(
+            "https://www.okx.com/api/v5/public/open-interest?instId=BTC-USDT-SWAP",
+            timeout=5,
+        )
+        if oi_res.status_code == 200:
+            oi_rows = oi_res.json().get("data", []) if isinstance(oi_res.json(), dict) else []
+            if oi_rows and oi_rows[0].get("oiCcy") not in (None, ""):
+                data["open_interest"] = float(oi_rows[0]["oiCcy"])
+
+        if data["status"] == "ok":
+            return data
+    except Exception as e:
+        logging.warning(f"OKX derivatives warning: {e}")
+
+    # 2. Bybit Linear
+    try:
+        bb_res = requests.get(
+            f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={symbol}",
+            timeout=5,
+        )
+        if bb_res.status_code == 200:
+            items = bb_res.json().get("result", {}).get("list", []) if isinstance(bb_res.json(), dict) else []
+            if items:
+                item = items[0]
+                if item.get("fundingRate") not in (None, ""):
+                    rate = float(item["fundingRate"])
+                    data["funding_rate"] = rate
+                    data["funding_rate_pct"] = rate * 100.0
+                    data["status"] = "fallback"
+                    data["source"] = "bybit"
+                if item.get("openInterest") not in (None, ""):
+                    data["open_interest"] = float(item["openInterest"])
+
+        if data["status"] in ("ok", "fallback"):
+            return data
+    except Exception as e:
+        logging.warning(f"Bybit derivatives warning: {e}")
+
+    # 3. Binance Futures
+    try:
+        f_res = requests.get(
+            f"https://fapi.binance.com/fapi/v1/fundingRate?symbol={symbol}&limit=1",
+            timeout=5,
+        )
         if f_res.status_code == 200:
             f_json = f_res.json()
             if f_json and isinstance(f_json, list):
                 rate = float(f_json[0].get("fundingRate", 0.0))
                 data["funding_rate"] = rate
                 data["funding_rate_pct"] = rate * 100.0
-        oi_res = requests.get(f"https://fapi.binance.com/fapi/v1/openInterest?symbol={symbol}", timeout=5)
+                data["status"] = "fallback"
+                data["source"] = "binance"
+
+        oi_res = requests.get(
+            f"https://fapi.binance.com/fapi/v1/openInterest?symbol={symbol}",
+            timeout=5,
+        )
         if oi_res.status_code == 200:
             data["open_interest"] = float(oi_res.json().get("openInterest", 0.0))
+
         return data
     except Exception as e:
-        logging.warning(f"Derivatives API warning: {e}")
+        logging.warning(f"Binance derivatives warning: {e}")
         data["status"] = "error"
         return data
 
@@ -449,6 +634,95 @@ def get_atr(ohlc: dict, period: int = ATR_PERIOD) -> float | None:
     return sum(trs[-period:]) / period
 
 
+def get_htf_trend(symbol: str = KRAKEN_SYMBOL, interval: int = HTF_TIMEFRAME) -> str:
+    now = time.time()
+    if (now - float(_htf_cache.get("ts", 0.0))) < HTF_CACHE_TTL_SEC:
+        return str(_htf_cache.get("trend", "range"))
+    raw_htf = get_ohlc(symbol, interval, limit=60)
+    if not raw_htf or len(raw_htf.get("closes", [])) < 52:
+        return str(_htf_cache.get("trend", "range"))
+    closed_htf = {k: v[:-1] for k, v in raw_htf.items()}
+    htf_trend = get_trend(closed_htf)
+    _htf_cache["ts"] = now
+    _htf_cache["trend"] = htf_trend
+    return htf_trend
+
+
+def get_24h_range_metrics(closed_ohlc: dict, price: float, bars_24h: int = 96):
+    highs = closed_ohlc.get("highs", [])
+    lows = closed_ohlc.get("lows", [])
+    if len(highs) < 20 or len(lows) < 20:
+        return None, None, 0.5
+    high_24h = max(highs[-bars_24h:])
+    low_24h = min(lows[-bars_24h:])
+    rng = high_24h - low_24h
+    if rng <= 0:
+        return high_24h, low_24h, 0.5
+    return high_24h, low_24h, (price - low_24h) / rng
+
+
+def is_eod_no_entry_window() -> bool:
+    now_utc = datetime.now(timezone.utc)
+    cur_min = now_utc.hour * 60 + now_utc.minute
+    return cur_min >= EOD_NO_NEW_START_MIN or cur_min < EOD_NO_NEW_END_MIN
+
+
+def update_auto_trailing_stop(stats: dict, pos: dict, bid: float, ask: float, atr_val: float | None) -> bool:
+    if not AUTO_TRAILING_ENABLED or not atr_val or atr_val <= 0:
+        return False
+
+    entry = float(pos["entry"])
+    tp = float(pos["tp"])
+    cur_sl = float(pos["sl"])
+    side = pos["side"]
+    tp_dist = abs(tp - entry)
+    if tp_dist <= 0:
+        return False
+
+    fee_buffer = FEE_MAKER + FEE_TAKER + 0.0010
+    trail_dist = atr_val * TRAILING_ATR_MULT
+
+    if side == "buy":
+        best_px = max(float(pos.get("best_price", entry)), bid)
+        pos["best_price"] = best_px
+        gain = best_px - entry
+        if gain < tp_dist * TRAILING_TRIGGER_RATIO:
+            return False
+        be_floor = entry * (1.0 + fee_buffer)
+        new_sl = round(max(be_floor, best_px - trail_dist), 2)
+        if new_sl > cur_sl and new_sl < bid:
+            pos["sl"] = new_sl
+            pos["trailing_active"] = True
+            save_state(stats)
+            logging.info(f"[AUTO TRAIL LONG] best={best_px:.2f} | SL: {cur_sl:.2f} -> {new_sl:.2f}")
+            send_telegram(
+                f"📐 *AUTO TRAILING SL (LONG)*\n"
+                f"Пик: `${best_px:.2f}` | Новый SL: `${new_sl:.2f}` (был `${cur_sl:.2f}`)"
+            )
+            return True
+
+    elif side == "sell":
+        best_px = min(float(pos.get("best_price", entry)), ask)
+        pos["best_price"] = best_px
+        gain = entry - best_px
+        if gain < tp_dist * TRAILING_TRIGGER_RATIO:
+            return False
+        be_ceil = entry * (1.0 - fee_buffer)
+        new_sl = round(min(be_ceil, best_px + trail_dist), 2)
+        if new_sl < cur_sl and new_sl > ask:
+            pos["sl"] = new_sl
+            pos["trailing_active"] = True
+            save_state(stats)
+            logging.info(f"[AUTO TRAIL SHORT] best={best_px:.2f} | SL: {cur_sl:.2f} -> {new_sl:.2f}")
+            send_telegram(
+                f"📐 *AUTO TRAILING SL (SHORT)*\n"
+                f"Минимум: `${best_px:.2f}` | Новый SL: `${new_sl:.2f}` (был `${cur_sl:.2f}`)"
+            )
+            return True
+
+    return False
+
+
 def get_trend(ohlc: dict) -> str:
     closes = ohlc["closes"]
     sma20 = calc_sma(closes, 20)
@@ -495,6 +769,8 @@ async def trading_loop() -> None:
     app.add_handler(CommandHandler("stats", stats_command))
     app.add_handler(CommandHandler("pos", pos_command))
     app.add_handler(CommandHandler("close", close_command))
+    app.add_handler(CommandHandler("diag", diag_command))
+    app.add_handler(CommandHandler("reset_cb", reset_cb_command))
     app.add_handler(CommandHandler("shutd", shutdown_command))
 
     async with app:
@@ -509,6 +785,7 @@ async def trading_loop() -> None:
                 try:
                     stats = load_state()
                     now_ts = time.time()
+                    stats["last_loop_ts"] = now_ts
                     today = str(date.today())
 
                     # 1. Сброс дневных счётчиков при смене календарного дня
@@ -529,7 +806,7 @@ async def trading_loop() -> None:
                         bid, ask = float(ticker["bid"]), float(ticker["ask"])
 
                         if pos["side"] == "buy" and bid <= float(pos["sl"]):
-                            pnl = finalize_trade_close(stats, pos, float(pos["sl"]), "SL CLOSE (LONG)", FEE_PCT, True)
+                            pnl = finalize_trade_close(stats, pos, float(pos["sl"]), "SL CLOSE (LONG)", FEE_TAKER, True)
                             send_telegram(f"🔴 *SL CLOSE (LONG)*\nPrice: `${pos['sl']:.2f}` | PnL: `${pnl:+.2f}`\nBalance: `${stats['paper_balance']:.2f}`")
                             continue
                         if pos["side"] == "buy" and ask >= float(pos["tp"]):
@@ -537,7 +814,7 @@ async def trading_loop() -> None:
                             send_telegram(f"🟢 *TP CLOSE (LONG)*\nPrice: `${pos['tp']:.2f}` | PnL: `${pnl:+.2f}`\nBalance: `${stats['paper_balance']:.2f}`")
                             continue
                         if pos["side"] == "sell" and ask >= float(pos["sl"]):
-                            pnl = finalize_trade_close(stats, pos, float(pos["sl"]), "SL CLOSE (SHORT)", FEE_PCT, True)
+                            pnl = finalize_trade_close(stats, pos, float(pos["sl"]), "SL CLOSE (SHORT)", FEE_TAKER, True)
                             send_telegram(f"🔴 *SL CLOSE (SHORT)*\nPrice: `${pos['sl']:.2f}` | PnL: `${pnl:+.2f}`\nBalance: `${stats['paper_balance']:.2f}`")
                             continue
                         if pos["side"] == "sell" and bid <= float(pos["tp"]):
@@ -634,46 +911,90 @@ async def trading_loop() -> None:
                     prev_open = closed_ohlc["opens"][-1]
 
                     if last_vol < avg_vol * 0.55 or (atr / prev_close) < MIN_ATR_PCT:
+                        record_skip(stats, "low_vol_or_atr")
                         await asyncio.sleep(60)
                         continue
 
                     vol_expanding = is_volatility_expanding(closed_ohlc, atr)
                     vol_spike = last_vol > avg_vol
+                    bullish_bar = prev_close > prev_open
+                    bearish_bar = prev_close < prev_open
 
-                    bb_long = (
+                    bb_long_raw = (
                         (prev_close <= lower)
+                        and bullish_bar
                         and (trend != "down")
                         and not (trend == "range" and prev_close < lower * 0.996)
                     )
-                    vwap_long = (
+                    vwap_long_raw = (
                         (prev_close > vwap)
+                        and bullish_bar
                         and vol_spike
                         and (trend == "up")
                         and (prev_close < upper)
                     )
-                    long_signal = (bb_long or vwap_long) and (funding_rate <= MAX_FUNDING_LONG)
-                    if TREND_FILTER and trend == "down":
-                        long_signal = False
+                    raw_long = bb_long_raw or vwap_long_raw
 
-                    bb_short = (
+                    bb_short_raw = (
                         (prev_close >= upper)
+                        and bearish_bar
                         and (trend != "up")
                         and not (trend == "range" and prev_close > upper * 1.004)
                     )
-                    vwap_short = (
+                    vwap_short_raw = (
                         (prev_close < vwap)
+                        and bearish_bar
                         and vol_spike
                         and (trend == "down")
                         and (prev_close > lower)
                     )
-                    short_signal = (bb_short or vwap_short) and (funding_rate >= MIN_FUNDING_SHORT)
+                    raw_short = bb_short_raw or vwap_short_raw
+
+                    long_signal = raw_long and (funding_rate <= MAX_FUNDING_LONG)
+                    short_signal = raw_short and (funding_rate >= MIN_FUNDING_SHORT)
+
+                    if TREND_FILTER and trend == "down":
+                        if long_signal:
+                            record_skip(stats, "trend_filter")
+                        long_signal = False
                     if TREND_FILTER and trend == "up":
+                        if short_signal:
+                            record_skip(stats, "trend_filter")
                         short_signal = False
+
+                    high_24h, low_24h, pos_24h = get_24h_range_metrics(closed_ohlc, prev_close, bars_24h=96)
+                    if short_signal and pos_24h <= RANGE_24H_EDGE_PCT:
+                        record_skip(
+                            stats,
+                            "near_24h_edge",
+                            f"SKIP Short near 24h Low: px={prev_close:.1f} range=[{low_24h:.1f}..{high_24h:.1f}] pos={pos_24h*100:.1f}%",
+                        )
+                        short_signal = False
+                    if long_signal and pos_24h >= (1.0 - RANGE_24H_EDGE_PCT):
+                        record_skip(
+                            stats,
+                            "near_24h_edge",
+                            f"SKIP Long near 24h High: px={prev_close:.1f} range=[{low_24h:.1f}..{high_24h:.1f}] pos={pos_24h*100:.1f}%",
+                        )
+                        long_signal = False
+
+                    if raw_long and not long_signal and not (TREND_FILTER and trend == "down"):
+                        record_skip(stats, "funding_filter")
+                    if raw_short and not short_signal and not (TREND_FILTER and trend == "up"):
+                        record_skip(stats, "funding_filter")
 
                     if (long_signal or short_signal) and vol_expanding:
                         stats["blocked_impulse_signals"] = int(stats.get("blocked_impulse_signals", 0)) + 1
-                        save_state(stats)
-                        logging.info("SKIP BB bounce: volatility expansion / impulse detected")
+                        record_skip(
+                            stats,
+                            "impulse_or_vol_exp",
+                            "SKIP BB bounce: volatility expansion / impulse detected",
+                        )
+                        await asyncio.sleep(60)
+                        continue
+
+                    if not long_signal and not short_signal:
+                        record_skip(stats, "no_signal")
                         await asyncio.sleep(60)
                         continue
 
@@ -701,6 +1022,8 @@ async def trading_loop() -> None:
                             "sl": sl,
                             "tp": tp,
                             "opened_at": now_ts,
+                            "entry_atr": float(atr),
+                            "entry_atr": float(atr),
                         }
                         stats["daily_trades"] = int(stats.get("daily_trades", 0)) + 1
                         save_state(stats)
@@ -720,6 +1043,8 @@ async def trading_loop() -> None:
                             "sl": sl,
                             "tp": tp,
                             "opened_at": now_ts,
+                            "entry_atr": float(atr),
+                            "entry_atr": float(atr),
                         }
                         stats["daily_trades"] = int(stats.get("daily_trades", 0)) + 1
                         save_state(stats)
