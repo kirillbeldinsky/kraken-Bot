@@ -70,6 +70,8 @@ LIMIT_ORDER_TTL_SEC = 300
 LIMIT_PRICE_OFFSET = 0.0
 
 COOLDOWN_HOURS = 4
+TP_COOLDOWN_HOURS = 2.0        # пауза 2 часа после удачного тейк-профита
+RANGE_24H_EDGE_PCT = 0.18     # не шортить в нижних 18% 24h диапазона и не лонговать в верхних 18%
 MAX_TRADES_PER_DAY = 3
 MAX_CONSECUTIVE_STOPS = 2
 MAX_CROSS_DAY_STOPS = 3
@@ -286,6 +288,22 @@ def get_atr(data: dict, periods: int = ATR_PERIOD) -> float:
     h, l, c = data["highs"], data["lows"], data["closes"]
     trs = [max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1])) for i in range(-periods, 0)]
     return sum(trs) / len(trs)
+
+
+def get_24h_range_metrics(closed_ohlc: dict, price: float, bars_24h: int = 96):
+    highs = closed_ohlc.get("highs", [])
+    lows = closed_ohlc.get("lows", [])
+    if len(highs) < 20 or len(lows) < 20:
+        return None, None, 0.5
+    h_slice = highs[-bars_24h:]
+    l_slice = lows[-bars_24h:]
+    high_24h = max(h_slice)
+    low_24h = min(l_slice)
+    rng = high_24h - low_24h
+    if rng <= 0:
+        return high_24h, low_24h, 0.5
+    pos = (price - low_24h) / rng
+    return high_24h, low_24h, pos
 
 
 def get_trend(data: dict) -> str:
@@ -525,6 +543,265 @@ async def cmd_reset_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("✅ Предохранители стопов и блокировки сброшены.")
 
 
+async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Использование: `/sync 10245.50`", parse_mode="Markdown")
+        return
+    try:
+        new_bal = float(context.args[0].replace(",", ".").replace("$", ""))
+        if new_bal <= 0:
+            raise ValueError("Balance must be positive")
+    except ValueError:
+        await update.message.reply_text("❌ Некорректная сумма. Пример: `/sync 10245.50`", parse_mode="Markdown")
+        return
+
+    st = load_state()
+    old_bal = float(st.get("paper_balance", PROP_START_BALANCE))
+    start_b = float(st.get("start_balance", PROP_START_BALANCE))
+    st["paper_balance"] = round(new_bal, 4)
+    st["total_pnl"] = round(new_bal - start_b, 4)
+    st["peak_equity"] = max(float(st.get("peak_equity", start_b)), new_bal)
+    if not st.get("open_position"):
+        st["day_start_equity"] = round(new_bal, 4)
+        st["daily_pnl"] = 0.0
+    save_state(st)
+
+    prog_pct = ((new_bal - start_b) / start_b) * 100.0
+    await update.message.reply_text(
+        f"🔄 *Баланс синхронизирован с биржей*\n"
+        f"Было: `${old_bal:.2f}` → Стало: `${new_bal:.2f}`\n"
+        f"Прогресс к +10%: `{prog_pct:+.2f}%` | Общий DD лимит: `-8.0%`",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_closed(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    st = load_state()
+    pos = st.get("open_position")
+    pending = st.get("pending_order")
+
+    if not pos:
+        if pending:
+            st["pending_order"] = None
+            save_state(st)
+            await update.message.reply_text("🗑️ Ожидающий сигнал отменён (`pending_order` очищен).", parse_mode="Markdown")
+        else:
+            await update.message.reply_text("❌ Нет открытой позиции для закрытия.")
+        return
+
+    exit_px = None
+    if context.args:
+        try:
+            val = float(context.args[0].replace(",", ".").replace("$", ""))
+            if val > 0:
+                exit_px = val
+        except ValueError:
+            pass
+
+    if exit_px is None:
+        t = get_ticker()
+        if not t:
+            await update.message.reply_text("❌ Укажите цену выхода: `/closed 60150.0`", parse_mode="Markdown")
+            return
+        exit_px = float(t["bid"] if pos["side"] == "buy" else t["ask"])
+
+    is_stop = (exit_px <= float(pos["sl"])) if pos["side"] == "buy" else (exit_px >= float(pos["sl"]))
+    reason = "MANUAL_SL_CONFIRMED" if is_stop else "MANUAL_CLOSE_CONFIRMED"
+
+    pnl = finalize_trade_close(st, exit_px, reason, is_stop=is_stop)
+    await update.message.reply_text(
+        f"✅ *Закрытие позиции подтверждено*\n"
+        f"Цена выхода: `${exit_px:.2f}` | Net PnL: `${pnl:+.2f}`\n"
+        f"Баланс: `${st['paper_balance']:.2f}`\n"
+        f"_Если баланс в HyroTrader отличается из-за комиссии, выровняйте через `/sync <сумма>`_.",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    st = load_state()
+    if st.get("open_position"):
+        await update.message.reply_text("⚠️ Позиция уже активна в стейте.")
+        return
+    pending = st.get("pending_order")
+    if not pending:
+        await update.message.reply_text("❌ Нет активного сигнала для подтверждения.")
+        return
+
+    entry_px = float(pending["limit_px"])
+    if context.args:
+        try:
+            custom_px = float(context.args[0].replace(",", ".").replace("$", ""))
+            if custom_px > 0:
+                entry_px = custom_px
+        except ValueError:
+            pass
+
+    qty = float(pending["qty"])
+    now_ts = int(time.time())
+    st["open_position"] = {
+        "side": pending["side"],
+        "entry": entry_px,
+        "qty": qty,
+        "sl": float(pending["sl"]),
+        "tp": float(pending["tp"]),
+        "entry_fee": entry_px * qty * FEE_MAKER,
+        "opened_ts": now_ts,
+    }
+    st["pending_order"] = None
+    st["daily_trades"] = int(st.get("daily_trades", 0)) + 1
+    save_state(st)
+
+    await update.message.reply_text(
+        f"✅ *Ручной вход подтверждён ({st['open_position']['side'].upper()})*\n"
+        f"Цена: `${entry_px:.2f}` | Объём: `{qty:.4f} BTC`\n"
+        f"SL: `${st['open_position']['sl']:.2f}` | TP: `${st['open_position']['tp']:.2f}`",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_test_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    st = load_state()
+    ticker = get_ticker()
+    ohlc = get_ohlc(limit=60)
+    eq = compute_live_equity(st, ticker)
+
+    if ticker and ohlc and len(ohlc["closes"]) >= 20:
+        closed = {k: ohlc[k][:-1] for k in ohlc}
+        atr = get_atr(closed) or 250.0
+        px = float(ticker["bid"])
+    else:
+        atr = 250.0
+        px = 60000.0
+
+    sl_dist = atr * ATR_MULTIPLIER
+    risk_usd = eq * RISK_PCT
+    qty = min(risk_usd / sl_dist, (eq * MAX_LEVERAGE) / px)
+    sl_px = px - sl_dist
+    tp_px = px * (1.0 + TAKE_PROFIT_PCT)
+
+    msg = (
+        f"🧪 *[TEST] СИГНАЛ LONG (образец карточки)*\n"
+        f"Инструмент: `{OKX_INST_ID}` | Цена входа: `${px:.2f}`\n"
+        f"Объём: `{qty:.4f} BTC` (риск `${risk_usd:.2f}`)\n"
+        f"🛑 SL: `${sl_px:.2f}` | 🎯 TP: `${tp_px:.2f}`\n"
+        f"_Тестовое сообщение: стейт и баланс не изменены._"
+    )
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+
+async def cmd_pos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    st = load_state()
+    pending = st.get("pending_order")
+    if pending:
+        rem = max(0, int(pending.get("expires_at", 0) - time.time()))
+        msg = (
+            f"⏳ *ОТЛОЖЕННЫЙ ОРДЕР ({pending['side'].upper()})*\n"
+            f"Цена входа: `${pending['limit_price']:.2f}` | Объём: `{(pending.get('qty') or pending.get('volume') or 0.0):.4f} BTC`\n"
+            f"🛑 SL: `${pending['sl']:.2f}` | 🎯 TP: `${pending['tp']:.2f}`\n"
+            f"Автоотмена через: `{rem} сек`"
+        )
+        await update.message.reply_text(msg, parse_mode="Markdown")
+        return
+
+    pos = st.get("open_position")
+    if not pos:
+        await update.message.reply_text("❌ Открытых позиций и активных ордеров нет.")
+        return
+
+    ticker = get_ticker()
+    if not ticker:
+        await update.message.reply_text("⚠️ Не удалось получить текущую котировку.")
+        return
+
+    cur_px = float(ticker["bid"]) if pos["side"] == "buy" else float(ticker["ask"])
+    entry = float(pos["entry"])
+    vol = float(pos.get("qty") or pos.get("volume") or 0.0)
+    sl = float(pos["sl"])
+    tp = float(pos["tp"])
+
+    if pos["side"] == "buy":
+        gross_pnl = (cur_px - entry) * vol
+        pnl_pct = ((cur_px - entry) / entry) * 100.0
+        dist_sl = ((entry - sl) / entry) * 100.0
+        dist_tp = ((tp - entry) / entry) * 100.0
+        side_str = "🟢 LONG"
+    else:
+        gross_pnl = (entry - cur_px) * vol
+        pnl_pct = ((entry - cur_px) / entry) * 100.0
+        dist_sl = ((sl - entry) / entry) * 100.0
+        dist_tp = ((entry - tp) / entry) * 100.0
+        side_str = "🔴 SHORT"
+
+    pnl_emoji = "📈" if gross_pnl >= 0 else "📉"
+    msg = (
+        f"{side_str} *Активная позиция*\n"
+        f"💵 Вход: `${entry:.2f}` | Текущая: `${cur_px:.2f}`\n"
+        f"📊 Объём: `{vol:.4f} BTC`\n"
+        f"{pnl_emoji} Плавающий PnL: `${gross_pnl:+.2f}` (`{pnl_pct:+.2f}%`)\n"
+        f"🛑 SL: `${sl:.2f}` (`-{dist_sl:.2f}%`) | 🎯 TP: `${tp:.2f}` (`+{dist_tp:.2f}%`)"
+    )
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+
+async def cmd_sl(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    st = load_state()
+    pos = st.get("open_position")
+    if not pos:
+        await update.message.reply_text("❌ Нет открытой позиции для изменения SL.")
+        return
+
+    old_sl = float(pos["sl"])
+    entry_px = float(pos["entry"])
+    side = pos["side"]
+    new_sl = None
+
+    if context.args:
+        try:
+            val = float(context.args[0].replace(",", ".").replace("$", ""))
+            if val > 0:
+                new_sl = round(val, 2)
+        except ValueError:
+            await update.message.reply_text("❌ Некорректная цена. Пример: `/sl 60386.34` или просто `/sl`", parse_mode="Markdown")
+            return
+    else:
+        rec = pos.get("recommended_sl")
+        if rec is None:
+            buf = globals().get("BE_FEE_BUFFER_PCT", 0.0015)
+            rec = round(entry_px * (1.0 + buf if side == "buy" else 1.0 - buf), 2)
+        new_sl = float(rec)
+
+    t = get_ticker()
+    if t:
+        cur_px = float(t["bid"] if side == "buy" else t["ask"])
+        if side == "buy" and new_sl >= cur_px:
+            await update.message.reply_text(
+                f"⚠️ Для LONG новый SL (`${new_sl:.2f}`) должен быть ниже текущей цены (`${cur_px:.2f}`).",
+                parse_mode="Markdown",
+            )
+            return
+        if side == "sell" and new_sl <= cur_px:
+            await update.message.reply_text(
+                f"⚠️ Для SHORT новый SL (`${new_sl:.2f}`) должен быть выше текущей цены (`${cur_px:.2f}`).",
+                parse_mode="Markdown",
+            )
+            return
+
+    pos["sl"] = new_sl
+    pos["sl_moved_confirmed"] = True
+    pos["level_alert_sent"] = False
+    st["open_position"] = pos
+    save_state(st)
+
+    logging.info(f"[SL UPDATED] {side.upper()} SL: {old_sl:.2f} -> {new_sl:.2f} via /sl")
+    await update.message.reply_text(
+        f"✅ *Stop-Loss обновлён в боте ({side.upper()})*\n"
+        f"Было: `${old_sl:.2f}` → Стало: `${new_sl:.2f}`\n"
+        f"Вход: `${entry_px:.2f}` | TP: `${float(pos['tp']):.2f}`",
+        parse_mode="Markdown",
+    )
+
+
 async def cmd_shutd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("🛑 Остановка торгового цикла...")
     stop_event.set()
@@ -605,54 +882,45 @@ async def trading_loop():
                 await asyncio.sleep(30)
                 continue
 
-            # 2. СОПРОВОЖДЕНИЕ ОТКРЫТОЙ ПОЗИЦИИ
+            # 2. СОПРОВОЖДЕНИЕ ОТКРЫТОЙ ПОЗИЦИИ (без автозакрытия — ждём /closed)
             pos = state.get("open_position")
             if pos and ticker:
+                hit_label = None
+                hit_px = None
                 if pos["side"] == "buy":
                     if ticker["bid"] <= pos["sl"]:
-                        finalize_trade_close(state, pos["sl"], "SL_HIT", is_stop=True)
+                        hit_label, hit_px = "STOP-LOSS", pos["sl"]
                     elif ticker["bid"] >= pos["tp"]:
-                        finalize_trade_close(state, pos["tp"], "TP_HIT", is_stop=False)
+                        hit_label, hit_px = "TAKE-PROFIT", pos["tp"]
                 else:
                     if ticker["ask"] >= pos["sl"]:
-                        finalize_trade_close(state, pos["sl"], "SL_HIT", is_stop=True)
+                        hit_label, hit_px = "STOP-LOSS", pos["sl"]
                     elif ticker["ask"] <= pos["tp"]:
-                        finalize_trade_close(state, pos["tp"], "TP_HIT", is_stop=False)
+                        hit_label, hit_px = "TAKE-PROFIT", pos["tp"]
+
+                if hit_label and not pos.get("level_alert_sent"):
+                    pos["level_alert_sent"] = True
+                    state["open_position"] = pos
+                    save_state(state)
+                    send_telegram(
+                        f"🔔 *Достигнут уровень {hit_label}* (`${hit_px:.2f}`)\n"
+                        f"Автозакрытие отключено. После закрытия в HyroTrader отправьте `/closed` (или `/closed <цена>`) и `/sync <баланс>`."
+                    )
                 await asyncio.sleep(10)
                 continue
 
-            # 3. ПРОВЕРКА ОЖИДАЮЩЕГО ЛИМИТНОГО ОРДЕРА (PENDING ORDER)
+            # 3. ПРОВЕРКА ОЖИДАЮЩЕГО ЛИМИТНОГО ОРДЕРА (ТОЛЬКО ПО /confirm)
             pending = state.get("pending_order")
-            if pending and ticker:
+            if pending:
                 if now_ts - pending["created_ts"] > LIMIT_ORDER_TTL_SEC:
                     state["pending_order"] = None
                     state["missed_limit_orders"] = int(state.get("missed_limit_orders", 0)) + 1
                     state["last_skip_reason"] = "limit_ttl_expired"
                     save_state(state)
+                    send_telegram("⌛ Сигнал истёк (5 мин без `/confirm`). Поиск новых сигналов возобновлён.")
                 else:
-                    filled = (pending["side"] == "buy" and ticker["ask"] <= pending["limit_px"]) or (
-                        pending["side"] == "sell" and ticker["bid"] >= pending["limit_px"]
-                    )
-                    if filled:
-                        entry_px = pending["limit_px"]
-                        qty = pending["qty"]
-                        state["open_position"] = {
-                            "side": pending["side"],
-                            "entry": entry_px,
-                            "qty": qty,
-                            "sl": pending["sl"],
-                            "tp": pending["tp"],
-                            "entry_fee": entry_px * qty * FEE_MAKER,
-                            "opened_ts": now_ts,
-                        }
-                        state["pending_order"] = None
-                        state["daily_trades"] = int(state.get("daily_trades", 0)) + 1
-                        save_state(state)
-                        send_telegram(
-                            f"✅ *Лимитный вход исполнен ({pending['side'].upper()})*\n"
-                            f"Цена: `${entry_px:.2f}` | Объём: `{qty:.4f} BTC`\n"
-                            f"SL: `${pending['sl']:.2f}` | TP: `${pending['tp']:.2f}`"
-                        )
+                    state["last_skip_reason"] = "waiting_manual_confirm"
+                    save_state(state)
                 await asyncio.sleep(10)
                 continue
 
@@ -757,6 +1025,13 @@ async def trading_loop():
                 }
                 state["last_skip_reason"] = "pending_long_placed"
                 save_state(state)
+                send_telegram(
+                    f"🟢 *СИГНАЛ LONG (ручной ввод на бирже)*\n"
+                    f"Инструмент: `{OKX_INST_ID}` | Цена входа: `${limit_px:.2f}`\n"
+                    f"Объём: `{qty:.4f} BTC` (риск `${risk_usd:.2f}`)\n"
+                    f"🛑 SL: `${sl_px:.2f}` | 🎯 TP: `${tp_px:.2f}`\n"
+                    f"После открытия на бирже отправьте `/confirm` (или `/confirm <цена>`)"
+                )
                 if EXECUTION_MODE == "OKX_LIVE" and okx_client:
                     okx_client.place_post_only_order_with_brackets(
                         OKX_INST_ID, "buy", qty / 0.01, limit_px, sl_px, tp_px
@@ -776,6 +1051,13 @@ async def trading_loop():
                 }
                 state["last_skip_reason"] = "pending_short_placed"
                 save_state(state)
+                send_telegram(
+                    f"🔴 *СИГНАЛ SHORT (ручной ввод на бирже)*\n"
+                    f"Инструмент: `{OKX_INST_ID}` | Цена входа: `${limit_px:.2f}`\n"
+                    f"Объём: `{qty:.4f} BTC` (риск `${risk_usd:.2f}`)\n"
+                    f"🛑 SL: `${sl_px:.2f}` | 🎯 TP: `${tp_px:.2f}`\n"
+                    f"После открытия на бирже отправьте `/confirm` (или `/confirm <цена>`)"
+                )
                 if EXECUTION_MODE == "OKX_LIVE" and okx_client:
                     okx_client.place_post_only_order_with_brackets(
                         OKX_INST_ID, "sell", qty / 0.01, limit_px, sl_px, tp_px
@@ -796,6 +1078,12 @@ async def main():
         app.add_handler(CommandHandler("stats", cmd_stats))
         app.add_handler(CommandHandler("close", cmd_close))
         app.add_handler(CommandHandler("reset_cb", cmd_reset_cb))
+        app.add_handler(CommandHandler("sync", cmd_sync))
+        app.add_handler(CommandHandler("confirm", cmd_confirm))
+        app.add_handler(CommandHandler("closed", cmd_closed))
+        app.add_handler(CommandHandler("test_card", cmd_test_card))
+        app.add_handler(CommandHandler("pos", cmd_pos))
+        app.add_handler(CommandHandler("sl", cmd_sl))
         app.add_handler(CommandHandler("shutd", cmd_shutd))
         await app.initialize()
         await app.start()
