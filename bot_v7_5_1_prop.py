@@ -4,7 +4,7 @@ import logging
 import os
 import time
 import uuid
-from datetime import datetime, date, timezone
+from datetime import datetime, timezone
 import requests
 from dotenv import load_dotenv
 from telegram import Update
@@ -22,6 +22,7 @@ LOG_FILE = "bot.log"
 VERSION = "v7.5.1-prop"
 SYMBOL = "BTC/USDT"
 EXCHANGE_SYMBOL = "BTC-USDT-SWAP"
+KRAKEN_SYMBOL = "XXBTZUSD"
 TIMEFRAME = 15
 LIMIT = 120
 
@@ -30,8 +31,8 @@ HYRO_PAT_TOKEN = os.getenv("HYRO_PAT_TOKEN", "")
 
 ### --- RISK & STRATEGY PARAMETERS ---
 START_BALANCE = PROP_START_BALANCE
-RISK_PCT = 0.006                    # снижено с 0.008 до 0.006 (~$30 риск при $5,000)
-RISK_PCT_PROFIT_LOCK = 0.004        # снижение риска после +7.5% профита
+RISK_PCT = 0.006                    # базовый риск 0.6% (~$30 при $5,000)
+RISK_PCT_PROFIT_LOCK = 0.005        # снижение риска до 0.5% после +7.5% профита
 MAX_LEVERAGE = 1.90                 # запас под лимит номинала <= 2.0x Allocation
 
 BB_PERIOD = 20
@@ -43,7 +44,7 @@ ATR_MULTIPLIER = 1.8
 TAKE_PROFIT_PCT = 0.015             # потолок TP +1.5%
 TP_SL_MULT = 2.0                    # адаптивный TP = min(1.5%, 2.0 * sl_dist)
 BE_TRIGGER_RATIO = 1.0              # перевод SL в безубыток+ при прохождении 1.0 * sl_dist
-BE_FEE_BUFFER_PCT = 0.00175         # буфер комиссий +0.175% для уровня безубытка
+BE_FEE_BUFFER_PCT = 0.00175         # целевой буфер комиссий +0.175% для уровня безубытка
 TRAILING_STEP_ATR = 0.5
 
 ### --- EXECUTION & FEES ---
@@ -54,7 +55,7 @@ FEE_PCT = FEE_TAKER
 SL_SLIPPAGE_BUFFER = 0.0010
 LIMIT_ORDER_TTL_SEC = 900           # 15 минут на подтверждение / исполнение карточки
 LIMIT_PRICE_OFFSET = 0.0
-MANUAL_ENTRY_MAX_DEV_PCT = 0.0008   # макс. отклонение ручного входа от сигнальной цены (0.08% / ~$38)
+MANUAL_ENTRY_MAX_DEV_PCT = 0.0008   # макс. отклонение ручного входа от сигнальной цены (0.08%)
 
 ### --- FILTERS & CIRCUIT BREAKERS ---
 MIN_ATR_PCT = 0.00045
@@ -68,7 +69,7 @@ TP_COOLDOWN_HOURS = 2.0
 MAX_TRADES_PER_DAY = 3
 
 MAX_CONSECUTIVE_STOPS = 2
-MAX_CROSS_DAY_STOPS = 2             # стоп-кран после 2 стопов подряд даже на стыке суток
+MAX_CROSS_DAY_STOPS = 2
 CROSS_DAY_CB_HOURS = 12
 
 PROP_MAX_DAILY_LOSS_PCT = 0.03
@@ -81,6 +82,7 @@ BB_EXPANSION_MAX = 1.35
 IMPULSE_BAR_ATR_MAX = 2.2
 MAX_FUNDING_LONG = 0.0003
 MIN_FUNDING_SHORT = -0.0003
+FUNDING_CACHE_TTL_SEC = 900
 
 ### --- LOGGING & TELEGRAM INIT ---
 logging.root.handlers.clear()
@@ -95,7 +97,9 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 STOP_EVENT = asyncio.Event()
+STATE_LOCK = asyncio.Lock()
 _MTF_1H_CACHE = {"ts": 0.0, "trend": "range"}
+_FUNDING_CACHE = {"ts": 0.0, "rate": 0.0, "source": "init"}
 
 
 def send_telegram(text: str) -> None:
@@ -280,7 +284,29 @@ def get_ohlc(symbol: str = EXCHANGE_SYMBOL, interval: int = TIMEFRAME, limit: in
                 "volumes": [float(x[5]) for x in rows],
             }
     except Exception as e:
-        logging.warning(f"OKX OHLC error ({bar}): {e}")
+        logging.warning(f"OKX OHLC error ({bar}), switching to Kraken fallback: {e}")
+
+    # Резервный источник: Kraken OHLC
+    try:
+        r = requests.get(
+            "https://api.kraken.com/0/public/OHLC",
+            params={"pair": KRAKEN_SYMBOL, "interval": interval},
+            timeout=8,
+        )
+        res = r.json().get("result", {})
+        pair_key = next((k for k in res.keys() if k != "last"), None)
+        if pair_key and res[pair_key]:
+            rows = res[pair_key][-limit:]
+            return {
+                "ts": [float(x[0]) for x in rows],
+                "opens": [float(x[1]) for x in rows],
+                "highs": [float(x[2]) for x in rows],
+                "lows": [float(x[3]) for x in rows],
+                "closes": [float(x[4]) for x in rows],
+                "volumes": [float(x[6]) for x in rows],
+            }
+    except Exception as e:
+        logging.error(f"Kraken OHLC fallback error ({interval}): {e}")
     return {}
 
 
@@ -296,34 +322,46 @@ def get_ticker(symbol: str = EXCHANGE_SYMBOL) -> dict:
             d = data[0]
             return {"bid": float(d["bidPx"]), "ask": float(d["askPx"]), "last": float(d["last"])}
     except Exception as e:
-        logging.warning(f"OKX ticker error: {e}")
+        logging.warning(f"OKX ticker error, switching to Kraken fallback: {e}")
+
+    try:
+        r = requests.get(
+            "https://api.kraken.com/0/public/Ticker",
+            params={"pair": KRAKEN_SYMBOL},
+            timeout=6,
+        )
+        res = r.json().get("result", {})
+        pair_key = next(iter(res.keys()), None)
+        if pair_key:
+            d = res[pair_key]
+            return {"bid": float(d["b"][0]), "ask": float(d["a"][0]), "last": float(d["c"][0])}
+    except Exception as e:
+        logging.error(f"Kraken ticker fallback error: {e}")
     return {}
 
 
 def get_derivatives_data(symbol: str = EXCHANGE_SYMBOL) -> float:
-    try:
-        r = requests.get(
-            "https://www.okx.com/api/v5/public/funding-rate",
-            params={"instId": symbol},
-            timeout=6,
-        )
-        data = r.json().get("data", [])
-        if data:
-            return float(data[0]["fundingRate"])
-    except Exception:
-        pass
-    try:
-        r = requests.get(
-            "https://api.bybit.com/v5/market/tickers",
-            params={"category": "linear", "symbol": "BTCUSDT"},
-            timeout=6,
-        )
-        lst = r.json().get("result", {}).get("list", [])
-        if lst:
-            return float(lst[0]["fundingRate"])
-    except Exception:
-        pass
-    return 0.0
+    now = time.time()
+    if now - _FUNDING_CACHE["ts"] < FUNDING_CACHE_TTL_SEC:
+        return _FUNDING_CACHE["rate"]
+
+    sources = [
+        ("OKX", "https://www.okx.com/api/v5/public/funding-rate", {"instId": symbol},
+         lambda j: float(j["data"][0]["fundingRate"])),
+        ("Bybit", "https://api.bybit.com/v5/market/tickers", {"category": "linear", "symbol": "BTCUSDT"},
+         lambda j: float(j["result"]["list"][0]["fundingRate"])),
+        ("Binance", "https://fapi.binance.com/fapi/v1/premiumIndex", {"symbol": "BTCUSDT"},
+         lambda j: float(j["lastFundingRate"])),
+    ]
+    for src_name, url, params, parser in sources:
+        try:
+            r = requests.get(url, params=params, timeout=5)
+            rate = parser(r.json())
+            _FUNDING_CACHE.update({"ts": now, "rate": rate, "source": src_name})
+            return rate
+        except Exception:
+            continue
+    return _FUNDING_CACHE["rate"]
 
 
 def get_bb(closed_ohlc: dict, period: int = BB_PERIOD, std_mult: float = BB_STD):
@@ -444,10 +482,14 @@ def update_breakeven_and_trailing(stats: dict, pos: dict, bid: float, ask: float
     if sl_dist <= 0:
         return False
 
+    # Динамический буфер BE: не превышает 45% от пройденного sl_dist, чтобы избежать мгновенного выбивания при низком ATR
+    max_safe_offset = sl_dist * 0.45
+    be_offset = min(entry_px * BE_FEE_BUFFER_PCT, max_safe_offset)
+
     if pos["side"] == "buy":
         gain = bid - entry_px
-        be_px = round(entry_px * (1.0 + BE_FEE_BUFFER_PCT), 2)
-        if gain >= sl_dist * BE_TRIGGER_RATIO and be_px > cur_sl:
+        be_px = round(entry_px + be_offset, 2)
+        if gain >= sl_dist * BE_TRIGGER_RATIO and be_px > cur_sl and be_px < (bid - 1.0):
             pos["sl"] = be_px
             pos["be_moved"] = True
             save_state(stats)
@@ -459,8 +501,8 @@ def update_breakeven_and_trailing(stats: dict, pos: dict, bid: float, ask: float
             return True
     elif pos["side"] == "sell":
         gain = entry_px - ask
-        be_px = round(entry_px * (1.0 - BE_FEE_BUFFER_PCT), 2)
-        if gain >= sl_dist * BE_TRIGGER_RATIO and be_px < cur_sl:
+        be_px = round(entry_px - be_offset, 2)
+        if gain >= sl_dist * BE_TRIGGER_RATIO and be_px < cur_sl and be_px > (ask + 1.0):
             pos["sl"] = be_px
             pos["be_moved"] = True
             save_state(stats)
@@ -483,15 +525,22 @@ def manage_open_position(stats: dict, ticker: dict) -> bool:
     sl = float(pos["sl"])
     tp = float(pos["tp"])
 
-    # Контроль дневной и общей просадки проп-счёта по плавающему эквити
+    # Контроль просадки и правила постоянства 40% по плавающему эквити
     unrealized = (bid - float(pos["entry"])) * float(pos["qty"]) if pos["side"] == "buy" else (float(pos["entry"]) - ask) * float(pos["qty"])
+    day_start = float(stats["day_start_balance"])
     cur_equity = float(stats["balance"]) + unrealized
-    day_dd = (float(stats["day_start_balance"]) - cur_equity) / float(stats["day_start_balance"])
+    day_dd = (day_start - cur_equity) / day_start
     tot_dd = (START_BALANCE - cur_equity) / START_BALANCE
+    day_profit_pct = (float(stats.get("daily_pnl", 0.0)) + unrealized) / day_start
 
     if day_dd >= PROP_SAFE_DAILY_STOP_PCT or tot_dd >= PROP_SAFE_TOTAL_STOP_PCT:
         exit_px = bid if pos["side"] == "buy" else ask
         finalize_trade_close(stats, exit_px, "PROP_DD_GUARD", FEE_TAKER)
+        return True
+
+    if day_profit_pct >= PROP_CONSISTENCY_DAY_CAP_PCT:
+        exit_px = bid if pos["side"] == "buy" else ask
+        finalize_trade_close(stats, exit_px, "CONSISTENCY_CAP", FEE_TAKER)
         return True
 
     update_breakeven_and_trailing(stats, pos, bid, ask)
@@ -529,13 +578,22 @@ def evaluate_entry_signal(stats: dict, closed_ohlc: dict, ticker: dict) -> None:
         return
 
     now_ts = time.time()
-    # Серийный стоп-кран (2 стопа подряд)
-    if int(stats.get("consecutive_stops", 0)) >= MAX_CROSS_DAY_STOPS:
+    # Серийный стоп-кран (2 стопа подряд внутри дня или сквозь границу суток)
+    if (
+        int(stats.get("consecutive_stops", 0)) >= MAX_CROSS_DAY_STOPS
+        or int(stats.get("daily_stop_streak", 0)) >= MAX_CONSECUTIVE_STOPS
+    ):
         if now_ts - float(stats.get("last_stop_time", 0.0)) < CROSS_DAY_CB_HOURS * 3600:
             record_skip(stats, "cross_day_cb")
             return
         stats["consecutive_stops"] = 0
+        stats["daily_stop_streak"] = 0
         save_state(stats)
+
+    day_start = float(stats.get("day_start_balance", START_BALANCE))
+    if float(stats.get("daily_pnl", 0.0)) >= day_start * (PROP_CONSISTENCY_DAY_CAP_PCT * 0.85):
+        record_skip(stats, "consistency_day_cap")
+        return
 
     if int(stats.get("daily_trades", 0)) >= MAX_TRADES_PER_DAY:
         record_skip(stats, "max_daily_trades")
@@ -606,23 +664,24 @@ def evaluate_entry_signal(stats: dict, closed_ohlc: dict, ticker: dict) -> None:
     if TREND_FILTER and trend == "down":
         long_sig = False
 
+    filter_reason = "no_signal"
     high_24h, low_24h, pos_24h = get_24h_range_metrics(closed_ohlc, prev_close, bars_24h=96)
     if short_sig and pos_24h <= RANGE_24H_EDGE_PCT:
-        record_skip(stats, "near_24h_low")
+        filter_reason = "near_24h_low"
         short_sig = False
     if long_sig and pos_24h >= (1.0 - RANGE_24H_EDGE_PCT):
-        record_skip(stats, "near_24h_high")
+        filter_reason = "near_24h_high"
         long_sig = False
 
     if long_sig and funding > MAX_FUNDING_LONG:
-        record_skip(stats, "high_funding_long")
+        filter_reason = "high_funding_long"
         long_sig = False
     if short_sig and funding < MIN_FUNDING_SHORT:
-        record_skip(stats, "low_funding_short")
+        filter_reason = "low_funding_short"
         short_sig = False
 
     if not long_sig and not short_sig:
-        record_skip(stats, "no_signal")
+        record_skip(stats, filter_reason)
         return
 
     side = "buy" if long_sig else "sell"
@@ -665,6 +724,7 @@ def evaluate_entry_signal(stats: dict, closed_ohlc: dict, ticker: dict) -> None:
         "sl": sl_px,
         "tp": tp_px,
         "initial_sl_dist": round(sl_dist, 2),
+        "tp_dist": round(tp_dist, 2),
         "created_ts": now_ts,
     }
     save_state(stats)
@@ -682,7 +742,8 @@ def evaluate_entry_signal(stats: dict, closed_ohlc: dict, ticker: dict) -> None:
 
 ### --- TELEGRAM COMMANDS & MAIN LOOP ---
 async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    stats = load_state()
+    async with STATE_LOCK:
+        stats = load_state()
     wr = (stats["total_wins"] / stats["total_trades"] * 100.0) if stats["total_trades"] > 0 else 0.0
     await update.message.reply_text(
         f"📊 *Stats {SYMBOL} {VERSION}*\n"
@@ -694,105 +755,212 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
-async def cmd_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    stats = load_state()
-    pending = stats.get("pending_order")
-    if not pending:
-        await update.message.reply_text("Нет активной карточки сигнала для подтверждения.")
-        return
-
-    ticker = get_ticker()
-    mkt_px = float(ticker.get("bid" if pending["side"] == "buy" else "ask", pending["signal_price"]))
-    force = False
-    actual_entry = mkt_px
-
-    if context.args:
-        if context.args[0].lower() == "force":
-            force = True
+async def cmd_pos(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    ticker = await asyncio.to_thread(get_ticker)
+    async with STATE_LOCK:
+        stats = load_state()
+    pos = stats.get("open_position")
+    if not pos:
+        pend = stats.get("pending_order")
+        if pend:
+            await update.message.reply_text(
+                f"⏳ *Ожидает подтверждения:* `{pend['side'].upper()}` @ `${pend['signal_price']:.2f}` (`{pend['qty']}` BTC)",
+                parse_mode="Markdown",
+            )
         else:
-            try:
-                actual_entry = float(context.args[0])
-            except ValueError:
-                await update.message.reply_text("Использование: `/confirm` или `/confirm 47450.0` или `/confirm force`", parse_mode="Markdown")
-                return
-
-    sig_px = float(pending["signal_price"])
-    dev_pct = (actual_entry - sig_px) / sig_px if pending["side"] == "buy" else (sig_px - actual_entry) / sig_px
-
-    if not force and dev_pct > MANUAL_ENTRY_MAX_DEV_PCT:
-        await update.message.reply_text(
-            f"⚠️ *ОТКЛОНЕНИЕ ЦЕНЫ ВХОДА СЛИШКОМ ВЕЛИКО*\n"
-            f"Сигнал: `${sig_px:.2f}` | Факт/рынок: `${actual_entry:.2f}` (`+{dev_pct * 100:.2f}%`).\n"
-            f"Это съедает >25% стоп-лосса. Дождитесь отката к `${sig_px:.2f}` или введите `/confirm force`.",
-            parse_mode="Markdown",
-        )
+            await update.message.reply_text("Открытых позиций и активных карточек нет.")
         return
 
-    stats["open_position"] = {
-        "side": pending["side"],
-        "branch": pending["branch"],
-        "entry": actual_entry,
-        "qty": pending["qty"],
-        "sl": pending["sl"],
-        "tp": pending["tp"],
-        "initial_sl_dist": pending["initial_sl_dist"],
-        "opened_ts": time.time(),
-        "be_moved": False,
-    }
-    stats["pending_order"] = None
-    stats["daily_trades"] = int(stats.get("daily_trades", 0)) + 1
-    save_state(stats)
+    cur_px = float(ticker.get("bid" if pos["side"] == "buy" else "ask", pos["entry"]))
+    upnl = (cur_px - float(pos["entry"])) * float(pos["qty"]) if pos["side"] == "buy" else (float(pos["entry"]) - cur_px) * float(pos["qty"])
+    await update.message.reply_text(
+        f"📌 *Активная позиция ({pos.get('branch', '')})*\n"
+        f"Сторона: `{pos['side'].upper()}` | Объём: `{pos['qty']}` BTC\n"
+        f"Вход: `${pos['entry']:.2f}` | Текущая: `${cur_px:.2f}`\n"
+        f"SL: `${pos['sl']:.2f}` (BE: `{pos.get('be_moved', False)}`) | TP: `${pos['tp']:.2f}`\n"
+        f"Плавающий PnL: `${upnl:+.2f}`",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_closed(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not os.path.exists(TRADES_HISTORY_FILE):
+        await update.message.reply_text("История сделок пока пуста.")
+        return
+    try:
+        with open(TRADES_HISTORY_FILE, "r", encoding="utf-8") as f:
+            lines = [json.loads(line) for line in f if line.strip()][-5:]
+        if not lines:
+            await update.message.reply_text("История сделок пока пуста.")
+            return
+        msg = ["📜 *Последние сделки:*"]
+        for t in reversed(lines):
+            msg.append(f"• `{t['side'].upper()}` ({t['reason']}): `${t['net_pnl']:+.2f}` | Bal: `${t['balance_after']:.2f}`")
+        await update.message.reply_text("\n".join(msg), parse_mode="Markdown")
+    except Exception as e:
+        await update.message.reply_text(f"Ошибка чтения истории: {e}")
+
+
+async def cmd_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    ticker = await asyncio.to_thread(get_ticker)
+    async with STATE_LOCK:
+        stats = load_state()
+        pending = stats.get("pending_order")
+        if not pending:
+            await update.message.reply_text("Нет активной карточки сигнала для подтверждения.")
+            return
+
+        mkt_px = float(ticker.get("bid" if pending["side"] == "buy" else "ask", pending["signal_price"]))
+        force = False
+        actual_entry = mkt_px
+
+        if context.args:
+            if context.args[0].lower() == "force":
+                force = True
+            else:
+                try:
+                    actual_entry = float(context.args[0])
+                except ValueError:
+                    await update.message.reply_text("Использование: `/confirm` или `/confirm 47450.0` или `/confirm force`", parse_mode="Markdown")
+                    return
+
+        sig_px = float(pending["signal_price"])
+        dev_pct = (actual_entry - sig_px) / sig_px if pending["side"] == "buy" else (sig_px - actual_entry) / sig_px
+
+        if not force and dev_pct > MANUAL_ENTRY_MAX_DEV_PCT:
+            await update.message.reply_text(
+                f"⚠️ *ОТКЛОНЕНИЕ ЦЕНЫ ВХОДА СЛИШКОМ ВЕЛИКО*\n"
+                f"Сигнал: `${sig_px:.2f}` | Факт/рынок: `${actual_entry:.2f}` (`+{dev_pct * 100:.2f}%`).\n"
+                f"Это съедает часть R:R. Дождитесь отката к `${sig_px:.2f}` или введите `/confirm force`.",
+                parse_mode="Markdown",
+            )
+            return
+
+        # Пересчитываем SL и TP от фактической цены входа с сохранением дистанций
+        sl_dist = float(pending["initial_sl_dist"])
+        tp_dist = float(pending.get("tp_dist", abs(float(pending["tp"]) - sig_px)))
+        adj_sl = round(actual_entry - sl_dist, 2) if pending["side"] == "buy" else round(actual_entry + sl_dist, 2)
+        adj_tp = round(actual_entry + tp_dist, 2) if pending["side"] == "buy" else round(actual_entry - tp_dist, 2)
+
+        stats["open_position"] = {
+            "side": pending["side"],
+            "branch": pending["branch"],
+            "entry": actual_entry,
+            "qty": pending["qty"],
+            "sl": adj_sl,
+            "tp": adj_tp,
+            "initial_sl_dist": sl_dist,
+            "opened_ts": time.time(),
+            "be_moved": False,
+        }
+        stats["pending_order"] = None
+        stats["daily_trades"] = int(stats.get("daily_trades", 0)) + 1
+        save_state(stats)
 
     await update.message.reply_text(
         f"✅ Позиция `{pending['side'].upper()}` подтверждена по `${actual_entry:.2f}` (`{pending['qty']}` BTC).\n"
-        f"SL: `${pending['sl']:.2f}` | TP: `${pending['tp']:.2f}`",
+        f"SL: `${adj_sl:.2f}` | TP: `${adj_tp:.2f}`",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_post_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if len(context.args) < 3:
+        await update.message.reply_text("Использование: `/post_confirm buy|sell <entry> <qty>`", parse_mode="Markdown")
+        return
+    side = context.args[0].lower()
+    if side not in ("buy", "sell"):
+        await update.message.reply_text("Сторона должна быть `buy` или `sell`.", parse_mode="Markdown")
+        return
+    try:
+        entry = float(context.args[1])
+        qty = float(context.args[2])
+    except ValueError:
+        await update.message.reply_text("Некорректные числа для цены или объёма.")
+        return
+
+    ohlc = await asyncio.to_thread(get_ohlc, EXCHANGE_SYMBOL, TIMEFRAME, LIMIT)
+    atr = get_atr({k: v[:-1] for k, v in ohlc.items()}, ATR_PERIOD) if ohlc else entry * 0.002
+    sl_dist = atr * (ATR_MULTIPLIER + (0.15 if side == "buy" else 0.25))
+    tp_dist = min(entry * TAKE_PROFIT_PCT, sl_dist * TP_SL_MULT)
+    sl_px = round(entry - sl_dist, 2) if side == "buy" else round(entry + sl_dist, 2)
+    tp_px = round(entry + tp_dist, 2) if side == "buy" else round(entry - tp_dist, 2)
+
+    async with STATE_LOCK:
+        stats = load_state()
+        stats["open_position"] = {
+            "side": side,
+            "branch": "post_confirm",
+            "entry": entry,
+            "qty": qty,
+            "sl": sl_px,
+            "tp": tp_px,
+            "initial_sl_dist": round(sl_dist, 2),
+            "opened_ts": time.time(),
+            "be_moved": False,
+        }
+        stats["pending_order"] = None
+        save_state(stats)
+
+    await update.message.reply_text(
+        f"✅ Позиция принята на сопровождение: `{side.upper()}` @ `${entry:.2f}` (`{qty}` BTC)\nSL: `${sl_px:.2f}` | TP: `${tp_px:.2f}`",
         parse_mode="Markdown",
     )
 
 
 async def cmd_close(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    stats = load_state()
-    pos = stats.get("open_position")
-    if not pos:
-        await update.message.reply_text("Открытой позиции нет.")
-        return
-    ticker = get_ticker()
-    exit_px = float(ticker.get("bid" if pos["side"] == "buy" else "ask", pos["entry"]))
-    if context.args:
-        try:
-            exit_px = float(context.args[0])
-        except ValueError:
-            pass
-    finalize_trade_close(stats, exit_px, "MANUAL_CLOSE", FEE_TAKER)
+    ticker = await asyncio.to_thread(get_ticker)
+    async with STATE_LOCK:
+        stats = load_state()
+        pos = stats.get("open_position")
+        if not pos:
+            await update.message.reply_text("Открытой позиции нет.")
+            return
+        exit_px = float(ticker.get("bid" if pos["side"] == "buy" else "ask", pos["entry"]))
+        if context.args:
+            try:
+                exit_px = float(context.args[0])
+            except ValueError:
+                pass
+        finalize_trade_close(stats, exit_px, "MANUAL_CLOSE", FEE_TAKER)
 
 
 async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args:
         await update.message.reply_text("Укажите баланс: `/sync 5000`", parse_mode="Markdown")
         return
-    stats = load_state()
-    new_bal = float(context.args[0])
-    stats["balance"] = new_bal
-    stats["day_start_balance"] = new_bal
-    save_state(stats)
+    try:
+        new_bal = float(context.args[0])
+    except ValueError:
+        await update.message.reply_text("Некорректное значение баланса.")
+        return
+    async with STATE_LOCK:
+        stats = load_state()
+        stats["balance"] = new_bal
+        stats["day_start_balance"] = new_bal
+        stats["peak_balance"] = max(float(stats.get("peak_balance", START_BALANCE)), new_bal)
+        save_state(stats)
     await update.message.reply_text(f"Баланс синхронизирован: `${new_bal:.2f}`", parse_mode="Markdown")
 
 
 async def cmd_reset_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    stats = load_state()
-    stats["consecutive_stops"] = 0
-    stats["daily_stop_streak"] = 0
-    stats["last_stop_time"] = 0.0
-    save_state(stats)
+    async with STATE_LOCK:
+        stats = load_state()
+        stats["consecutive_stops"] = 0
+        stats["daily_stop_streak"] = 0
+        stats["last_stop_time"] = 0.0
+        save_state(stats)
     await update.message.reply_text("Счётчики стопов и предохранители сброшены.")
 
 
 async def cmd_diag(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    stats = load_state()
+    async with STATE_LOCK:
+        stats = load_state()
     lag = int(time.time() - float(stats.get("last_loop_ts", 0)))
     await update.message.reply_text(
         f"🩺 *Diag {VERSION}*\n"
         f"Lag цикла: `{lag}s` | Причина пропуска: `{stats.get('last_skip_reason')}`\n"
+        f"Funding ({_FUNDING_CACHE['source']}): `{_FUNDING_CACHE['rate']:+.5f}` | 1H: `{_MTF_1H_CACHE['trend']}`\n"
         f"Счётчики: `{json.dumps(stats.get('skip_counts', {}))}`",
         parse_mode="Markdown",
     )
@@ -804,30 +972,33 @@ async def cmd_shutd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def trading_loop() -> None:
-    send_telegram(f"🚀 *Bot started {VERSION}* | Pair: `{SYMBOL}` | Risk: `{RISK_PCT*100:.1f}%`")
+    await asyncio.to_thread(send_telegram, f"🚀 *Bot started {VERSION}* | Pair: `{SYMBOL}` | Risk: `{RISK_PCT*100:.1f}%`")
     while not STOP_EVENT.is_set():
         try:
-            stats = load_state()
-            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            if stats.get("last_day") != today:
-                stats["last_day"] = today
-                stats["day_start_balance"] = float(stats["balance"])
-                stats["daily_trades"] = 0
-                stats["daily_pnl"] = 0.0
-                stats["daily_stop_streak"] = 0
+            ticker, ohlc = await asyncio.gather(
+                asyncio.to_thread(get_ticker),
+                asyncio.to_thread(get_ohlc, EXCHANGE_SYMBOL, TIMEFRAME, LIMIT),
+            )
+            async with STATE_LOCK:
+                stats = load_state()
+                today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                if stats.get("last_day") != today:
+                    stats["last_day"] = today
+                    stats["day_start_balance"] = float(stats["balance"])
+                    stats["daily_trades"] = 0
+                    stats["daily_pnl"] = 0.0
+                    stats["daily_stop_streak"] = 0
 
-            stats["last_loop_ts"] = time.time()
-            ticker = get_ticker()
-            ohlc = get_ohlc(EXCHANGE_SYMBOL, TIMEFRAME, LIMIT)
+                stats["last_loop_ts"] = time.time()
 
-            if ticker and ohlc and len(ohlc.get("closes", [])) > 55:
-                closed_ohlc = {k: v[:-1] for k, v in ohlc.items()}
-                if stats.get("open_position"):
-                    manage_open_position(stats, ticker)
-                else:
-                    manage_pending_order(stats, ticker)
-                    evaluate_entry_signal(stats, closed_ohlc, ticker)
-            save_state(stats)
+                if ticker and ohlc and len(ohlc.get("closes", [])) > 55:
+                    closed_ohlc = {k: v[:-1] for k, v in ohlc.items()}
+                    if stats.get("open_position"):
+                        manage_open_position(stats, ticker)
+                    else:
+                        manage_pending_order(stats, ticker)
+                        await asyncio.to_thread(evaluate_entry_signal, stats, closed_ohlc, ticker)
+                save_state(stats)
         except Exception as e:
             logging.exception(f"Loop error: {e}")
 
@@ -837,7 +1008,10 @@ async def trading_loop() -> None:
 async def main() -> None:
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("pos", cmd_pos))
+    app.add_handler(CommandHandler("closed", cmd_closed))
     app.add_handler(CommandHandler("confirm", cmd_confirm))
+    app.add_handler(CommandHandler("post_confirm", cmd_post_confirm))
     app.add_handler(CommandHandler("close", cmd_close))
     app.add_handler(CommandHandler("sync", cmd_sync))
     app.add_handler(CommandHandler("reset_cb", cmd_reset_cb))
