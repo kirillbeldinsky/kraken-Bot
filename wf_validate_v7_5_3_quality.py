@@ -82,7 +82,8 @@ def simulate_slice(
     max_tot_dd = 0.0
     skips = {}
 
-    for i in range(start_idx, end_idx):
+    safe_start = max(start_idx, 100)
+    for i in range(safe_start, end_idx):
         ts = ohlc_15m["ts"][i]
         dt = datetime.fromtimestamp(ts, tz=timezone.utc)
         day_str = dt.strftime("%Y-%m-%d")
@@ -226,7 +227,6 @@ def simulate_slice(
             skips["mtf_1h"] = skips.get("mtf_1h", 0) + 1
             short_sig = False
 
-        # Дополнительный фильтр наклона 1H для VWAP-пробоев
         if cfg["strict_1h_slope"] and sma20_1h > 0:
             if vwap_long and close_1h < sma20_1h:
                 skips["slope_1h"] = skips.get("slope_1h", 0) + 1
